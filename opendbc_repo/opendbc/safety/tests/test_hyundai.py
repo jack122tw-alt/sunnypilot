@@ -222,6 +222,26 @@ class TestHyundaiSafetyAltLimits2(TestHyundaiSafety):
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
 @parameterized_class(LDA_BUTTON)
+class TestHyundaiSafetyCustinTorque409(TestHyundaiSafety):
+  MAX_RATE_UP = 3
+  MAX_RATE_DOWN = 7
+  MAX_TORQUE_LOOKUP = [0], [409]
+  # DRIVER_TORQUE_ALLOWANCE stays 50 (inherited)
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestHyundaiSafetyCustinTorque409":
+      raise unittest.SkipTest
+
+  def setUp(self):
+    super().setUp()
+    # parameterized_class overwrites SAFETY_PARAM_SP with the LDA_BUTTON
+    # variants, so OR the Custin flag in here instead of as a class attr.
+    self._safety_param_sp = self.SAFETY_PARAM_SP | HyundaiSafetyFlagsSP.CUSTIN_TORQUE_409
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    self.safety.init_tests()
+@parameterized_class(LDA_BUTTON)
 class TestHyundaiSafetyCameraSCC(TestHyundaiSafety):
   SAFETY_PARAM = HyundaiSafetyFlags.CAMERA_SCC
 

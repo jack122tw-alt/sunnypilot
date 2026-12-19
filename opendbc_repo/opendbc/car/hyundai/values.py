@@ -56,6 +56,14 @@ class CarControllerParams:
     else:
       self.STEER_MAX = 384
 
+    # Custin only: raise the torque ceiling 384 -> 409 (hcop measured >=415
+    # faults the MDPS, 406-411 did not). The scale stays at the original
+    # STEER_MAX so normal torque output is unchanged; only requests above
+    # the old ceiling can use the extra headroom.
+    self.STEER_TORQUE_SCALE = self.STEER_MAX
+    if CP.carFingerprint == CAR.HYUNDAI_CUSTIN_1ST_GEN:
+      self.STEER_MAX = 409
+
 
 class HyundaiSafetyFlags(IntFlag):
   EV_GAS = 1
