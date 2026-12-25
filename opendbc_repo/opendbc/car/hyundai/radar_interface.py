@@ -2,6 +2,7 @@ import bisect
 import copy
 import math
 import os
+import statistics
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -49,6 +50,69 @@ CORNER_OBJECT_430_RIGHT_START_ADDR = 0x440
 CORNER_OBJECT_430_MSG_COUNT_PER_SIDE = 8
 CORNER_OBJECT_430_SLOTS_PER_MSG = 7
 CORNER_OBJECT_430_TRACK_ID_OFFSET = 300
+
+# The Custin carries its track list at 0x238 on bus 1 rather than in the Mando
+# 0x500 block. Fields were reverse engineered from the car's own logs, see
+# opendbc/dbc/custin_radar.dbc. Ported from henryopen hcop (c4-only) via the
+# zoompilot custin-radar-main build; only the radar parsing, nothing else.
+# The thirty addresses are ten targets of three messages each, not thirty tracks.
+# This is enabled by the CUSTIN_RADAR flag alone, never by EnableRadarTracks:
+# that param forces openpilot longitudinal on carrot, which would disable the
+# factory FCA/AEB on this classic-CAN car (no ESCC).
+CUSTIN_RADAR_START_ADDR = 0x238
+CUSTIN_RADAR_STRIDE = 3
+CUSTIN_RADAR_TRACKS = 10
+CUSTIN_RADAR_ADDRS = tuple(range(CUSTIN_RADAR_START_ADDR,
+                                CUSTIN_RADAR_START_ADDR + CUSTIN_RADAR_STRIDE * CUSTIN_RADAR_TRACKS,
+                                CUSTIN_RADAR_STRIDE))
+CUSTIN_PRIMARY_ONLY = True  # see the comment in _update_custin
+CUSTIN_MIN_RANGE = 2.0      # below this is bumper clutter, and an empty slot reads zero
+CUSTIN_PRIMARY_MIN_RANGE = 0.5  # except on the stock ACC's own pick (stopped-behind car)
+CUSTIN_MAX_ABS_Y = 5.5      # this lane and the two beside it; roadside structure sits outside
+CUSTIN_WINDOW = 12          # ~0.36 s of history at 33 Hz
+CUSTIN_MIN_SAMPLES = 6
+CUSTIN_MAX_GAP = 0.2        # seconds without an update before a slot is considered reused
+CUSTIN_MIN_SCORE = 30       # the radar's own tracking score, 31 is saturated
+CUSTIN_LANE_SCORE = 20      # a low score in our own lane is still a car, see _update_custin
+CUSTIN_LANE_HALF_WIDTH = 1.5  # metres, where a car we are following actually sits
+CUSTIN_MIN_HITS = 8         # consecutive good frames before a track is handed over
+CUSTIN_MAX_JUMP = 3.0       # metres of range jump that means a different object took the slot
+
+
+class CustinSlot:
+  """Speed comes from the track's own V_ABS; range is averaged over a short window."""
+
+  def __init__(self):
+    self.hist: deque = deque(maxlen=CUSTIN_WINDOW)
+
+  def reset(self):
+    self.hist.clear()
+
+  def update(self, t, d_rel, v_abs) -> bool:
+    """-> True when a different object has taken the slot."""
+    swapped = bool(self.hist) and (t - self.hist[-1][0] > CUSTIN_MAX_GAP
+                                   or abs(d_rel - self.hist[-1][1]) > CUSTIN_MAX_JUMP)
+    if swapped:
+      self.hist.clear()
+    self.hist.append((t, d_rel, v_abs))
+    return swapped
+
+  def solve(self, v_ego):
+    """-> (dRel, vRel) or None, with vRel from the radar's V_ABS rather than
+    differentiating range (which reads ~1.5 m of noise on a 30 m target and can
+    call a stationary car 'opening'). The median rejects the odd bad frame."""
+    if not self.hist:
+      return None
+    v_rel = statistics.median([p[2] for p in self.hist]) - v_ego
+    if len(self.hist) < CUSTIN_MIN_SAMPLES:
+      return self.hist[-1][1], v_rel
+    ts = [p[0] for p in self.hist]
+    ds = [p[1] for p in self.hist]
+    n = len(ts)
+    mean_t = sum(ts) / n
+    mean_d = sum(ds) / n
+    return mean_d + v_rel * (ts[-1] - mean_t), v_rel
+
 CORNER_OBJECT_430_DBC = 'hyundai_canfd_corner_radar_430_generated'
 
 
@@ -205,6 +269,10 @@ def corner_object_position_valid(d_rel: float, y_rel: float) -> bool:
 
 
 def get_radar_can_parser(CP, radar_tracks, msg_start_addr, msg_count, required_msg_count, radar_group4=False):
+  if CP.flags & HyundaiFlags.CUSTIN_RADAR:
+    # Stride-3 track list on bus 1 at 33 Hz; trigger is the last slot, 0x253.
+    messages = [(f"RADAR_TRACK_{addr:x}", 33) for addr in CUSTIN_RADAR_ADDRS]
+    return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, 1)
   if not radar_tracks:
     return None
   #if Bus.radar not in DBC[CP.carFingerprint]:
@@ -635,6 +703,7 @@ class RadarInterface(RadarInterfaceBase):
     super().__init__(CP)
     
     self.canfd = True if CP.flags & HyundaiFlags.CANFD else False
+    self.custin = bool(CP.flags & HyundaiFlags.CUSTIN_RADAR)
     self.radar_group1 = False
     self.radar_group3 = False
     self.radar_group4 = not self.canfd and bool(CP.extFlags & HyundaiExtFlags.RADAR_GROUP4.value)
@@ -650,16 +719,20 @@ class RadarInterface(RadarInterfaceBase):
       else:
         self.radar_start_addr = RADAR_START_ADDR_CANFD2
         self.radar_msg_count = RADAR_MSG_COUNT2
+    elif self.custin:
+      self.radar_start_addr = CUSTIN_RADAR_START_ADDR
+      self.radar_msg_count = CUSTIN_RADAR_TRACKS
     else:
       self.radar_start_addr = RADAR_START_ADDR
       self.radar_msg_count = RADAR_MSG_COUNT4 if self.radar_group4 else RADAR_MSG_COUNT
     self.radar_required_msg_count = self.radar_msg_count
-    if not self.canfd and not self.radar_group4:
+    if not self.canfd and not self.radar_group4 and not self.custin:
       self.radar_required_msg_count = RADAR_REQUIRED_MSG_COUNT
 
     self.params = Params()
     self.radar_track_mode = self.params.get_int("EnableRadarTracks")
-    self.radar_tracks = self.radar_track_mode >= 1
+    # Custin parsing is flag-gated, independent of EnableRadarTracks (see above).
+    self.radar_tracks = self.radar_track_mode >= 1 or self.custin
     self.bosch = None
     self._bosch_objects = ()
     self._bosch_now_ns = 0
@@ -722,16 +795,25 @@ class RadarInterface(RadarInterfaceBase):
     hda2_scc_disabled = (self.canfd and bool(CP.flags & HyundaiFlags.CANFD_HDA2)
                          and CP.openpilotLongitudinalControl
                          and not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC))
-    use_scc_parser = self.bosch is not None or not (
-      self.radar_tracks and (hda2_scc_disabled or (not self.canfd and not (CP.flags & HyundaiFlags.CAMERA_SCC))))
+    # Custin primary (0x238) replaces the SCC11 lead point; no SCC parser,
+    # so the same car is never published twice.
+    use_scc_parser = not self.custin and (self.bosch is not None or not (
+      self.radar_tracks and (hda2_scc_disabled or (not self.canfd and not (CP.flags & HyundaiFlags.CAMERA_SCC)))))
     self.rcp_scc = get_radar_can_parser_scc(CP) if use_scc_parser else None
     self.trigger_msg_scc = 416 if self.canfd else 0x420
 
     self.trigger_msg_tracks = self.radar_start_addr + self.radar_required_msg_count - 1
+    if self.custin:
+      self.trigger_msg_tracks = CUSTIN_RADAR_ADDRS[-1]  # 0x253, stride-3 list
     self.trigger_msg_corner_objects = CORNER_OBJECT_235_START_ADDR + CORNER_OBJECT_235_MSG_COUNT - 1
     self.trigger_msg_corner_objects_180 = CORNER_OBJECT_180_START_ADDR + CORNER_OBJECT_180_MSG_COUNT - 1
     self.trigger_msg_corner_objects_430 = CORNER_OBJECT_430_RIGHT_START_ADDR + CORNER_OBJECT_430_MSG_COUNT_PER_SIDE - 1
     self.track_id = 0
+    self.custin_slots = {addr: CustinSlot() for addr in CUSTIN_RADAR_ADDRS} if self.custin else {}
+    self.custin_hits: dict[int, int] = dict.fromkeys(self.custin_slots, 0)
+    self.custin_frame_time = 0.
+    self.custin_track_id = 42  # clear of the fixed slot ids 32..41
+    self.all_points: list = []  # every track, where pts measured is primary-only
 
     self.corner_objects_available = self.rcp_corner_objects is not None or self.rcp_corner_objects_180 is not None or self.rcp_corner_objects_430 is not None
     self.radar_off_can = CP.radarUnavailable and not self.corner_objects_available and self.bosch is None
@@ -769,6 +851,13 @@ class RadarInterface(RadarInterfaceBase):
       self.pts[SCC_TID] = structs.RadarData.RadarPoint()
       self.pts[SCC_TID].trackId = SCC_TID
       self.pts[SCC_TID].radarSource = "scc"
+    if self.custin and self.rcp_tracks is not None:
+      # Primary target takes the SCC lead slot (SCC_TID); the other nine
+      # fixed slots (32..41) stay unmeasured, primary-only as on zoompilot.
+      self.pts[SCC_TID] = structs.RadarData.RadarPoint()
+      self.pts[SCC_TID].measured = False
+      self.pts[SCC_TID].trackId = self.custin_track_id
+      self.pts[SCC_TID].radarSource = "custinRadar"
     if self.rcp_corner_objects is not None:
       for slot in range(CORNER_OBJECT_235_MSG_COUNT):
         t_id = CORNER_OBJECT_235_TRACK_ID_OFFSET + slot
@@ -886,6 +975,8 @@ class RadarInterface(RadarInterfaceBase):
 
   def update(self, can_strings):
     self.frame += 1
+    if self.custin and can_strings:
+      self.custin_frame_time = can_strings[-1][0] * 1e-9
     if self.radar_off_can or (self.bosch is None and self.rcp_tracks is None and self.rcp_scc is None and self.rcp_corner_objects is None and self.rcp_corner_objects_180 is None and self.rcp_corner_objects_430 is None):
       return super().update(None)
 
@@ -1007,6 +1098,9 @@ class RadarInterface(RadarInterfaceBase):
     return ret
 
   def _update(self, updated_messages):
+    if self.custin:
+      self._update_custin(updated_messages)
+      return
     if self.radar_group3:
       objects = {
         addr: Group3Object.from_signals(self.rcp_tracks.vl[f"RADAR_TRACK_{addr:x}"])
@@ -1128,6 +1222,62 @@ class RadarInterface(RadarInterfaceBase):
           self.pts[t_id].yvRel = msg['LAT_SPEED2']
 
         t_id += 1
+
+  def _update_custin(self, updated_messages):
+    # 0x238 is the target the car's own ACC has locked onto. The rest of the
+    # list is raw (a guardrail can read as a car keeping station), so every
+    # slot is decoded into all_points while only the primary is measured.
+    # v_ego comes from RadarInterfaceBase.update_carrot (delay-compensated),
+    # so no wheel-speed parser is needed here.
+    v_ego = getattr(self, 'v_ego', 0.)
+    self.all_points = []
+    for index, addr in enumerate(CUSTIN_RADAR_ADDRS):
+      msg = self.rcp_tracks.vl[f"RADAR_TRACK_{addr:x}"]
+      primary = index == 0
+      t_id = SCC_TID if primary else 32 + index
+      point = self.pts[t_id]
+
+      rng = msg['LONG_DIST']
+      y_rel = -msg['LAT_DIST']
+      slot = self.custin_slots[addr]
+
+      floor = CUSTIN_PRIMARY_MIN_RANGE if primary else CUSTIN_MIN_RANGE
+      # SCORE tracks lateral offset/track age more than reading quality, so let
+      # lateral offset decide what counts as ours (see hcop for measurements).
+      in_lane = abs(y_rel) < CUSTIN_LANE_HALF_WIDTH
+      score_ok = (msg['SCORE'] >= CUSTIN_MIN_SCORE
+                  or (in_lane and msg['SCORE'] >= CUSTIN_LANE_SCORE))
+      keep = (addr in updated_messages and rng > floor and score_ok
+              and (primary or abs(y_rel) < CUSTIN_MAX_ABS_Y))
+      if keep:
+        # 0x238 is whichever target the stock ACC has chosen, not a fixed slot,
+        # so it changes car without saying so; a jump/gap means a new trackId.
+        if slot.update(self.custin_frame_time, rng, msg['V_ABS']) and primary:
+          self.custin_track_id += 1
+          point.trackId = self.custin_track_id
+        self.custin_hits[addr] = min(self.custin_hits[addr] + 1, CUSTIN_MIN_HITS)
+      else:
+        slot.reset()
+        self.custin_hits[addr] = 0
+
+      fit = slot.solve(v_ego)
+      valid = fit is not None and self.custin_hits[addr] >= CUSTIN_MIN_HITS
+      if valid:
+        point.dRel, point.vRel = fit
+        point.yRel = y_rel
+        point.vLead = point.vRel + v_ego
+        point.aRel = float('nan')
+        point.yvRel = 0.
+        self.all_points.append(point)
+      # Primary-only publication: non-primary slots are never measured.
+      point.measured = bool(valid and primary and CUSTIN_PRIMARY_ONLY)
+      if not point.measured and primary:
+        point.dRel = 0
+        point.yRel = 0
+        point.vRel = 0
+        point.vLead = v_ego
+        point.aRel = float('nan')
+        point.yvRel = 0
 
   def _update_corner_objects(self, updated_messages):
     if self.rcp_corner_objects is None:
