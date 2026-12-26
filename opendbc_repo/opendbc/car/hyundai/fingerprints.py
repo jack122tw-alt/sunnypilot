@@ -363,6 +363,7 @@ FW_VERSIONS = {
     ],
     (Ecu.fwdCamera, 0x7c4, None): [
       b'\xf1\x00KU2 MFC  AT CHN LHD 1.00 1.02 99211-O3000 220923',
+      b'\xf1\x00KU2 MFC  AT CHN LHD 1.00 1.01 99211-O3000 210406',
     ],
   },
   CAR.KIA_STINGER: {
